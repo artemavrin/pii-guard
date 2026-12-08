@@ -150,3 +150,22 @@ def test_keep_and_block_types_for_one_request(client: TestClient) -> None:
         "/s/metobe_m9/v1/chat/mask", json={"messages": messages, "keep": ["NOPE"]}, headers=RU
     )
     assert bad.status_code == 400
+
+
+def test_allowed_values_go_as_they_are(client: TestClient) -> None:
+    # Metobe's source titles: a value the model takes for a name is no personal data there.
+    messages = [{"role": "user", "content": f"@Ольге Петровне покажи продажи, почта {EMAIL}."}]
+    response = client.post(
+        "/s/metobe_m10/v1/chat/mask",
+        json={"messages": messages, "allow": ["ольге петровне"]},
+        headers=RU,
+    )
+    assert response.status_code == 200, response.text
+    out = response.json()
+    assert "@Ольге Петровне покажи" in json.dumps(out["body"], ensure_ascii=False)
+    assert {e["type"] for e in out["entities"]} == {"EMAIL"}
+    for allow in ("Ольга", [""], [1]):
+        bad = client.post(
+            "/s/metobe_m11/v1/chat/mask", json={"messages": messages, "allow": allow}, headers=RU
+        )
+        assert bad.status_code == 400

@@ -114,3 +114,14 @@ def test_unmasked_records_nothing(vault: Vault) -> None:
     before = (session.generation, session.entry_count, session.entities())
     session.unmasked([TEXT, "új név: Minta Kende"], "hu")
     assert (session.generation, session.entry_count, session.entities()) == before
+
+
+def test_a_value_after_a_json_escape_is_swept(vault: Vault) -> None:
+    # A tool result in JSON writes a line break and a tab as "\n\t": the "t" stands right before
+    # the value. The sweep read it as part of the word and left the value, while the outbound
+    # check reads the unescaped text and refused.
+    session = _session(vault)
+    escaped = '{"text": "Szerző:\\n\\tTeszt Elek, kész"}'
+    masked = session.mask(escaped, [])
+    assert NAME not in masked
+    assert session.unmasked([masked], "hu") == []

@@ -371,6 +371,31 @@ async def chat_completions(
     return response, stats
 
 
+def without_allowed(text: str, spans: list[Span], allow: tuple[str, ...]) -> list[Span]:
+    """``spans`` without those inside an occurrence of an allowed value (case-insensitive).
+
+    Only spans the value covers whole are dropped: "Ромашка" in "@Ромашка покажи" goes as it is,
+    a name next to it is still masked.
+    """
+    if not spans:
+        return spans
+    lowered = text.casefold()
+    if len(lowered) != len(text):  # a fold that changes lengths would shift the offsets
+        lowered = text.lower()
+    if len(lowered) != len(text):
+        return spans
+    covered: list[tuple[int, int]] = []
+    for value in allow:
+        needle = value.casefold() if len(value.casefold()) == len(value) else value.lower()
+        start = lowered.find(needle)
+        while start >= 0:
+            covered.append((start, start + len(needle)))
+            start = lowered.find(needle, start + 1)
+    if not covered:
+        return spans
+    return [s for s in spans if not any(a <= s.start and s.end <= b for a, b in covered)]
+
+
 async def mask_chat_request(
     gateway: Gateway,
     body: dict[str, Any],
@@ -387,6 +412,7 @@ async def mask_chat_request(
     dry: bool = False,
     keep: frozenset[EntityType] = frozenset(),
     block: frozenset[EntityType] = frozenset(),
+    allow: tuple[str, ...] = (),
 ) -> tuple[VaultSession, bytes, list[list[Span]], float]:
     session, created = gateway.session(headers, body, path_session, stats, trace)
     # A dry run (Metobe's preview of a draft) masks in a fork: the same placeholders, and nothing
@@ -415,6 +441,12 @@ async def mask_chat_request(
             )
             issued = gateway.issued_ids.of(working.session_id)
             spans = without_opaque_ids(collected.slots, spans, issued)
+            # Values the caller says are no personal data (Metobe's source titles) go as they are.
+            if allow:
+                spans = [
+                    without_allowed(slot.text, found, allow)
+                    for slot, found in zip(collected.slots, spans, strict=True)
+                ]
             # The caller's own policy for this request (Metobe's settings): a blocked type stops it,
             # a kept type goes as it is.
             if block and any(s.entity_type in block for found in spans for s in found):

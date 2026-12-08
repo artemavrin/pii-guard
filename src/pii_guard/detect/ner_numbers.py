@@ -35,7 +35,7 @@ passes untouched. For each span:
      from 2020-2035 that is no valid Romanian CNP, after an optional letter prefix
      (``TR20261029141749``); a year and serial (``2025/098820``); a 3-7-7 order number. An OCR
      ``O`` for a ``0`` counts as the digit. Tuned on the synthetic ``cee-dev`` split only;
-   - an amount, or part of one: a decimal (``48170.94``), the digits before ``.94``, the cents.
+   - an amount, or part of one: a decimal (``51280.47``), the digits before ``.94``, the cents.
 
    Everything else is kept (fail closed). Two more drop rules were tried on a fresh synthetic
    split and left out: an uncued all-digit number that fails every card, giro and IBAN check,
@@ -145,7 +145,7 @@ _S10_RE = re.compile(r"[A-Z]{2}[0-9O]{9}[A-Z]{2}")
 _STAMP_RE = re.compile(r"(?:[A-Z]{1,4}-?)?([0-9O]{13,14})")
 _YEAR_SERIAL_RE = re.compile(r"(?:[A-Z]{1,4} )?(?:19|20)\d{2}/\d{3,6}")
 _ORDER_377_RE = re.compile(r"\d{3}-\d{7}-\d{7}")
-_DECIMAL_RE = re.compile(r"\d{1,3}(?:[ ,.]\d{3})*[.,]\d{2}|\d+[.,]\d{2}")
+_DECIMAL_RE = re.compile(r"\d{1,3}(?:[ ,.]\d{3})*[.,]\d{1,2}|\d+[.,]\d{1,2}")
 _DECIMAL_AFTER_RE = re.compile(r"[.,]\d{1,2}(?![\w.,])")
 _TOKEN_CHAR = re.compile(r"[0-9A-Za-z_]")
 _COMMA_RE = re.compile(",")
@@ -183,6 +183,27 @@ def _lexicons() -> tuple[
     if negatives is None:
         negatives = list(_NEGATIVE)
     return _lexicon(pos_words), _lexicon(negatives)
+
+
+@lru_cache(maxsize=1)
+def _header_lexicon() -> tuple[frozenset[str], tuple[str, ...]]:
+    """Folded ``weak`` words of every pack (amounts, totals): negative in a column header only.
+
+    In prose an account number often follows "amount" or "Сумма" (LAB-1293); a column headed
+    "Сумма" or "СуммаПродаж" holds amounts, never identity numbers.
+    """
+    from pii_guard.languages.references import pack_references
+
+    words = [
+        _fold(entry.text.split()[0].rstrip(".")) + ("*" if entry.suffix else "")
+        for _, entries in pack_references()
+        for entry in entries
+        if entry.weak
+    ]
+    return _lexicon(words)
+
+
+on_change(_header_lexicon.cache_clear)
 
 
 # A new pack's reference words rebuild the lexicons, like its cue words.
@@ -225,11 +246,19 @@ def _fold(text: str) -> str:
     return fold(text)
 
 
-def _classify_label(label: str) -> bool | None:
-    """The cue of a label (a CSV header, a key): its last cue word wins, positive over none."""
+def _classify_label(label: str, *, header: bool = False) -> bool | None:
+    """The cue of a label (a CSV header, a key): its last cue word wins, positive over none.
+
+    A column ``header`` also reads the packs' ``weak`` words as negative (:func:`_header_lexicon`).
+    """
     verdict: bool | None = None
     for m in _WORD_RE.finditer(_fold(label)):
-        word_verdict = _classify_word(m.group())
+        word = m.group()
+        word_verdict = _classify_word(word)
+        if word_verdict is None and header:
+            exact, stems = _header_lexicon()
+            if word in exact or any(word.startswith(st) for st in stems):
+                word_verdict = False
         if word_verdict is not None:
             verdict = word_verdict
     return verdict
@@ -248,7 +277,7 @@ def cue_before(text: str, start: int, *, label_words: int = _LABEL_WORDS) -> boo
     """
     header = _csv_header(text, start)
     if header is not None:
-        verdict = _classify_label(header)
+        verdict = _classify_label(header, header=True)
         if verdict is not None:
             return verdict
     line_start = text.rfind("\n", 0, start) + 1
@@ -301,13 +330,15 @@ def _split_fields(line: str) -> list[str]:
 class _CsvIndex:
     """The lines of one text and, per line, the first line of its CSV block, built once.
 
-    A row's block is the run of lines just above it with the same number of unquoted commas,
-    and its first line is the header candidate. Walking back over the block again for every
-    number was quadratic in rows (LAB-1352); this is one pass over the text, on first use.
+    A row's block is the run of lines just above it with the same number of unquoted commas
+    (tabs for a ``tsv`` index), and its first line is the header candidate. Walking back over
+    the block again for every number was quadratic in rows (LAB-1352); this is one pass over
+    the text, on first use.
     """
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, tsv: bool = False) -> None:
         self.text = text
+        self.tsv = tsv
         self.starts: list[int] = []
         self.commas: list[list[int]] = []
         self.top: list[int] = []
@@ -318,7 +349,12 @@ class _CsvIndex:
         self.starts = [0, *(m.end() for m in re.finditer("\n", text))]
         ends = [*(s - 1 for s in self.starts[1:]), len(text)]
         for i, (start, end) in enumerate(zip(self.starts, ends, strict=True)):
-            self.commas.append(_unquoted_commas(text[start:end]))
+            line = text[start:end]
+            self.commas.append(
+                [i for i, ch in enumerate(line) if ch == "\t"]
+                if self.tsv
+                else _unquoted_commas(line)
+            )
             same = i > 0 and len(self.commas[i - 1]) == len(self.commas[i])
             self.top.append(self.top[i - 1] if same else i)
 
@@ -328,13 +364,14 @@ class _CsvIndex:
         line = bisect_right(self.starts, pos) - 1
         commas = self.commas[line]
         top = self.top[line]
-        if len(commas) < 2 or top == line:
+        if len(commas) < (1 if self.tsv else 2) or top == line:
             return None
         if top not in self._fields:
             end = self.starts[top + 1] - 1
             header = self.text[self.starts[top] : end]
             digit = any(ch.isdigit() for ch in header)
-            self._fields[top] = None if digit else _split_fields(header)
+            fields = [f.strip() for f in header.split("\t")] if self.tsv else None
+            self._fields[top] = None if digit else fields or _split_fields(header)
         fields = self._fields[top]
         if fields is None:
             return None  # the block's first line holds a digit: a data row, no header
@@ -344,6 +381,7 @@ class _CsvIndex:
 
 #: The index of the text :func:`check_numbers` is checking, shared by all its spans.
 _INDEX: ContextVar[_CsvIndex | None] = ContextVar("ner_numbers_csv_index", default=None)
+_TSV_INDEX: ContextVar[_CsvIndex | None] = ContextVar("ner_numbers_tsv_index", default=None)
 
 
 def _csv_header(text: str, pos: int) -> str | None:
@@ -353,8 +391,18 @@ def _csv_header(text: str, pos: int) -> str | None:
     same number of fields, and holds no digit. Commas inside double quotes, in the header as in
     the row, don't separate fields.
     """
+    line_start = text.rfind("\n", 0, pos) + 1
     line_end = text.find("\n", pos)
-    if text.count(",", text.rfind("\n", 0, pos) + 1, line_end if line_end >= 0 else len(text)) < 2:
+    line_end = line_end if line_end >= 0 else len(text)
+    if text.count("\t", line_start, line_end) >= 1:
+        # A tab-separated row (a 1C query result, a spreadsheet paste): its header the same way.
+        tsv_index = _TSV_INDEX.get()
+        if tsv_index is None or tsv_index.text is not text:
+            tsv_index = _CsvIndex(text, tsv=True)
+        header = tsv_index.header(pos)
+        if header is not None:
+            return header
+    if text.count(",", line_start, line_end) < 2:
         return None  # not a row (most values): no index needed
     index = _INDEX.get()
     if index is None or index.text is not text:
@@ -384,14 +432,14 @@ def _run_start(text: str, start: int) -> int:
 
 
 def _amount(text: str, start: int, end: int) -> bool:
-    """True if ``text[start:end]`` is an amount or part of one (``48170.94``, ``…70.94``)."""
+    """True if ``text[start:end]`` is an amount or part of one (``51280.47``, ``…70.94``)."""
     if _DECIMAL_RE.fullmatch(text[start:end]):
         return True
     if not text[start:end].isdigit():
         return False
-    if _DECIMAL_AFTER_RE.match(text, end):  # "48170" of "48170.94"
+    if _DECIMAL_AFTER_RE.match(text, end):  # "48170" of "51280.47"
         return True
-    # "94" of "48170.94": the cents after a decimal mark
+    # "94" of "51280.47": the cents after a decimal mark
     return end - start <= 2 and start >= 2 and text[start - 1] in ".," and text[start - 2].isdigit()
 
 
@@ -443,7 +491,14 @@ def _reference(value: str) -> bool:
     return _stamp(digits) if len(digits) == 14 else _epoch_ms(digits)
 
 
-def number_verdict(text: str, start: int, end: int) -> bool:
+#: Languages whose identity and account numbers are never a bare run of up to eight digits:
+#: Russian ones are 9 (foreign passport), 10, 11, 12, 16 or 20 digits long. Such an uncued
+#: run in their text is an amount or a count ("Колокольчик 2875300", a 1C sales total).
+_NO_SHORT_IDS = frozenset({"ru"})
+_SHORT_ID_DIGITS = 8
+
+
+def number_verdict(text: str, start: int, end: int, language: str | None = None) -> bool:
     """True to keep the NER number ``text[start:end]``, False to drop it."""
     tok_start, tok_end = _token(text, start, end)
     token = text[tok_start:tok_end]
@@ -462,6 +517,13 @@ def number_verdict(text: str, start: int, end: int) -> bool:
     if cue is not None:
         return cue
     if any(_reference(v) for v in {token, tail, text[start:end]}):
+        return False
+    value = text[start:end]
+    if (
+        language in _NO_SHORT_IDS
+        and all(ch.isdigit() or ch.isspace() for ch in value)
+        and sum(ch.isdigit() for ch in value) <= _SHORT_ID_DIGITS
+    ):
         return False
     return not (_amount(text, start, end) or _amount(text, tok_start, tok_end))
 
@@ -510,12 +572,14 @@ def _cut_references(text: str, start: int, end: int) -> list[tuple[int, int]]:
     return out
 
 
-def check_numbers(text: str, spans: Sequence[Span]) -> list[Span]:
+def check_numbers(text: str, spans: Sequence[Span], language: str | None = None) -> list[Span]:
     """``spans`` with the NER numbers that fail :func:`number_verdict` removed or cut down."""
     token = _INDEX.set(_CsvIndex(text))
+    tsv_token = _TSV_INDEX.set(_CsvIndex(text, tsv=True))
     try:
-        return _check_numbers(text, spans)
+        return _check_numbers(text, spans, language)
     finally:
+        _TSV_INDEX.reset(tsv_token)
         _INDEX.reset(token)
 
 
@@ -529,12 +593,40 @@ def _line_remainder(text: str, span_start: int, field: tuple[int, int]) -> bool:
     return b - a < _MIN_PIECE and text.find("\n", span_start, a) >= 0
 
 
-def _check_numbers(text: str, spans: Sequence[Span]) -> list[Span]:
+_SPACED_AMOUNT_RE = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}")
+_GROUP_BEFORE_RE = re.compile(r"\d{1,3}[ \u00a0\u202f]$")
+_CENTS_AFTER_RE = re.compile(r"[.,]\d{1,2}(?![\d.,])")
+
+
+def _spaced_amount(text: str, start: int, end: int) -> bool:
+    """True if a ``PHONE`` span is an amount: ``2 875 300``, ``1 536 844.28``, ``51280.47``.
+
+    The model tags amounts written in groups of three as phones (Metobe, a 1C sales table).
+    The span is widened over the digit groups and cents around it first (the model may tag
+    ``536 844.28`` of ``1 536 844.28``). A phone has no cents, and without them groups of
+    three with at most nine digits are no phone; a phone cue before it keeps it.
+    """
+    while (m := _GROUP_BEFORE_RE.search(text, max(0, start - 4), start)) is not None:
+        start = m.start()
+    if (m := _CENTS_AFTER_RE.match(text, end)) is not None:
+        end = m.end()
+    value = text[start:end]
+    if _SPACED_AMOUNT_RE.fullmatch(value) is None:
+        return False
+    cents = _CENTS_AFTER_RE.search(value) is not None
+    if not cents and sum(ch.isdigit() for ch in value) > 9:
+        return False
+    return cue_before(text, start) is not True
+
+
+def _check_numbers(text: str, spans: Sequence[Span], language: str | None) -> list[Span]:
     out: list[Span] = []
     for span in spans:
         if span.entity_type not in NUMBER_TYPES | _SPLIT_TYPES:
             out.append(span)
             continue
+        if span.entity_type in _SPLIT_TYPES and _spaced_amount(text, span.start, span.end):
+            continue  # "2 875 300,00": an amount, before its decimal comma reads as a separator
         fields = _fields(text, span.start, span.end)
         split = len(fields) > 1
         if split:
@@ -545,7 +637,7 @@ def _check_numbers(text: str, spans: Sequence[Span]) -> list[Span]:
                 continue
         else:
             fields = [c for f in fields for c in _cut_references(text, *f)]
-        kept = [f for f in fields if number_verdict(text, f[0], f[1])]
+        kept = [f for f in fields if number_verdict(text, f[0], f[1], language)]
         if kept == [(span.start, span.end)]:
             out.append(span)
             continue

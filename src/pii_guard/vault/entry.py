@@ -573,19 +573,26 @@ def _literal_forms(
     """:func:`_forms` as ``(pattern, literal)``: the pattern matches the literal's tokens."""
     forms = [(_occurrence(matcher, value, entity_type), value)]
     for stem, suffix in variant_stems(matcher, value, entity_type):
-        left = r"(?<!\w)" if _is_word_char(stem[0]) else ""
+        left = _LEFT if _is_word_char(stem[0]) else ""
         forms.append((f"{left}{_body(stem)}(?=(?:{suffix})(?!\\w))", stem))
     return forms
 
 
 def _occurrence(matcher: InflectionMatcher, value: str, entity_type: EntityType) -> str:
     """``value`` between word boundaries, optionally followed by an allowed suffix."""
-    left = r"(?<!\w)" if _is_word_char(value[0]) else ""
+    left = _LEFT if _is_word_char(value[0]) else ""
     right = ""
     if _is_word_char(value[-1]):
         suffix = matcher.suffix_pattern(value, entity_type)
         right = f"(?=(?:{suffix})?(?!\\w))" if suffix else r"(?!\w)"
     return left + _body(value) + right
+
+
+#: A value starts a word: no word character before it, or a JSON escape (``\\n``, ``\\t``,
+#: ``\\r``) right before it. A tool result in JSON writes a line break and a tab as ``\\n\\t``; the
+#: ``t`` is not part of the word, and the outbound check (which reads the unescaped text) must
+#: not find a value the sweep left there.
+_LEFT = r"(?:(?<!\w)|(?<=\\[nrt]))"
 
 
 def _is_word_char(char: str) -> bool:
@@ -952,7 +959,7 @@ def _occurs_alone(text: str, lemma: str, span: Span) -> bool:
     Case-sensitive, so ``Kornél`` is not read as ``Kor`` + ``nél`` because ``kor`` (a common
     word) occurs in the text.
     """
-    left = r"(?<!\w)" if _is_word_char(lemma[0]) else ""
+    left = _LEFT if _is_word_char(lemma[0]) else ""
     pattern = re.compile(f"{left}{_body(lemma)}(?!\\w)")
     return any(m.end() <= span.start or m.start() >= span.end for m in pattern.finditer(text))
 

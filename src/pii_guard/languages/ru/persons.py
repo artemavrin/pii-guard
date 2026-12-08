@@ -46,6 +46,10 @@ from pii_guard.languages.ru.names import (
 from pii_guard.types import EntityType, Span
 from pii_guard.vault.placeholders import PLACEHOLDER_RE
 
+#: A name starts a word: no word character or hyphen before it, or a JSON escape (``\\n``,
+#: ``\\t``) right before it.
+_LEFT = r"(?:(?<![\w-])|(?<=\\[nrt]))"
+
 __all__ = ["NOTE", "LabelSession", "Registry", "has_labels", "prepare", "render"]
 
 DETECTOR = "ru_person"
@@ -156,13 +160,11 @@ def _sweep_patterns(person: Person) -> list[tuple[re.Pattern[str], bool]]:
     patterns: list[tuple[re.Pattern[str], bool]] = []
     if forms:
         alternation = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
-        patterns.append(
-            (re.compile(rf"(?<![\w-])(?:{alternation})(?![\w-])", re.IGNORECASE), False)
-        )
+        patterns.append((re.compile(rf"{_LEFT}(?:{alternation})(?![\w-])", re.IGNORECASE), False))
     if p.first and not _common_word(p.first):
         first = {inflect(p, ("i",), c) for c in ("nomn", "gent", "datv", "accs", "ablt", "loct")}
         alternation = "|".join(re.escape(f) for f in sorted(first, key=len, reverse=True))
-        patterns.append((re.compile(rf"(?<![\w-])(?:{alternation})(?![\w-])"), True))
+        patterns.append((re.compile(rf"{_LEFT}(?:{alternation})(?![\w-])"), True))
     return patterns
 
 

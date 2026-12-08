@@ -9,6 +9,8 @@ The app keeps its own provider client and runs the gateway's pipeline in two hal
   original value, for the app's "what the model saw" view.
   ``"keep"`` and ``"block"`` (lists of entity types) are the app's policy for this request: kept
   types go as they are, a blocked type refuses the request (``blocked_by_policy``, 422).
+  ``"allow"`` (a list of strings) names values that are no personal data in this app, such as
+  its data sources' titles: a span inside one goes as it is, whatever type the model gave it.
   With ``"dry": true`` the body is masked in a fork of the session (a draft's preview): the
   same placeholders a send would print, nothing registered.
 - ``POST /s/<session>/v1/chat/restore``: the model's answer back to original values —
@@ -70,6 +72,24 @@ def _types(value: Any) -> frozenset[EntityType]:
         raise InvalidChatRequestError("unknown entity type in keep or block") from None
 
 
+#: At most this many allowed values per request, each at most this long.
+_MAX_ALLOW = 200
+_MAX_ALLOW_LENGTH = 200
+
+
+def _allowed(value: Any) -> tuple[str, ...]:
+    """The app's allowed values: a list of short non-empty strings, or a bad request."""
+    if value is None:
+        return ()
+    if (
+        not isinstance(value, list)
+        or len(value) > _MAX_ALLOW
+        or not all(isinstance(v, str) and 0 < len(v.strip()) <= _MAX_ALLOW_LENGTH for v in value)
+    ):
+        raise InvalidChatRequestError("allow must be a list of short non-empty strings")
+    return tuple(v.strip() for v in value)
+
+
 def _call_ids(body: dict[str, Any]) -> list[str]:
     ids: list[str] = []
     for message in body.get("messages") or []:
@@ -120,6 +140,7 @@ async def chat_mask(request: Request) -> dict[str, Any]:
     # The app's settings for this request: types to leave as they are, types that stop it.
     keep = _types(body.pop("keep", None))
     block = _types(body.pop("block", None))
+    allow = _allowed(body.pop("allow", None))
     body.setdefault("model", "gpt-4o")
     request.state.pii_guard_request_id = new_request_id()
     timer = RequestTimer(received_at)
@@ -153,6 +174,7 @@ async def chat_mask(request: Request) -> dict[str, Any]:
             dry=dry,
             keep=keep,
             block=block,
+            allow=allow,
         )
         return (session, payload), stats
 

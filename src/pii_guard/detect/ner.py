@@ -887,12 +887,25 @@ class NerDetector:
         if self.number_checks:
             # Format, checksum and cue checks for the numbers the model proposes (LAB-1293).
             found = sorted(
-                set(check_numbers(text, found)),
+                set(check_numbers(text, found, language)),
                 key=lambda s: (s.start, s.end, s.entity_type.value),
             )
+        # An address holds a word, and no amount: a bare number tagged ADDRESS is a split amount
+        # or a day, and a name before an amount ("Одуванчик 1240905.62") is a table row.
+        found = [
+            s for s in found if s.entity_type is not EntityType.ADDRESS or _address_like(s.text)
+        ]
         found = relabel_brands(text, found, language)  # brand names as PERSON (LAB-1336)
         # File names, paths, code and tool names in agent text are not personal data (LAB-1470).
         return guard_spans(text, found, language)
+
+
+_ADDRESS_AMOUNT_RE = re.compile(r"\d{4,}[.,]\d{1,2}(?!\d)")
+
+
+def _address_like(value: str) -> bool:
+    """False for an ADDRESS span with no letter, or holding an amount with four digits or more."""
+    return any(c.isalpha() for c in value) and _ADDRESS_AMOUNT_RE.search(value) is None
 
 
 # A ``,`` or ``;`` with a capitalised word right after it: a cell boundary before a name in a

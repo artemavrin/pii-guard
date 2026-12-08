@@ -696,6 +696,46 @@ def _code_context_vetoed(text: str, start: int, end: int, entity_type: EntityTyp
     )
 
 
+_CYR_CAMEL_RE = re.compile("[\u0430-\u044f\u0451][\u0410-\u042f\u0401]")  # Cyrillic lower, upper
+_LOWER_CAMEL_RE = re.compile(r"^[a-z]+[A-Z]")
+
+
+def _glued_identifier(text: str, start: int, end: int) -> bool:
+    """``[start, end)`` lies in one word that is an identifier, not a name (Metobe, 1C).
+
+    A Cyrillic word with a capital inside (``НачалоПериода``, ``ВоронкаПродаж``: 1C names;
+    Russian names are separate words), a Latin word that starts lower case and has a capital
+    inside (``isError``, ``byMetadata``; ``McDonald`` starts upper case), or a word right after
+    ``&`` (a 1C query parameter, ``&НачалоПериода``). The word runs over letters and digits of
+    its own script only, so the ``t`` of an escaped ``\\t`` before it is not part of it.
+    """
+    first = next((ch for ch in text[start:end] if ch.isalpha()), "")
+    if not first:
+        return False
+    cyrillic = _cyrillic(first)
+
+    def same(ch: str) -> bool:
+        return ch.isdigit() or ch == "_" or (ch.isalpha() and _cyrillic(ch) == cyrillic)
+
+    ws, we = start, end
+    while ws > 0 and same(text[ws - 1]):
+        ws -= 1
+    while we < len(text) and same(text[we]):
+        we += 1
+    word = text[ws:we]
+    if ws > 0 and text[ws - 1] == "&":
+        return True
+    if any(ch.isalpha() and _cyrillic(ch) != cyrillic for ch in word):
+        return False  # the span ran over a script change: not one word
+    if cyrillic:
+        return _CYR_CAMEL_RE.search(word) is not None
+    return word.isascii() and _LOWER_CAMEL_RE.match(word) is not None
+
+
+def _cyrillic(ch: str) -> bool:
+    return "\u0400" <= ch <= "\u04ff"
+
+
 def _vetoed(
     text: str,
     start: int,
@@ -728,7 +768,8 @@ def _vetoed(
     ):
         return True
     return entity_type is EntityType.PERSON and (
-        _software_context(text, start, end, language, persons)
+        _glued_identifier(text, start, end)
+        or _software_context(text, start, end, language, persons)
         or _eponym(text, start, end, persons)
         or _family_firm_word(text, start, end)
     )

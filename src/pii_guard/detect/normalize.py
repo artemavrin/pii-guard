@@ -359,8 +359,11 @@ def _fold_lookalikes(chars: list[str]) -> None:
     joined = "".join(chars)
     for match in _WORD_RE.finditer(joined):
         start, end = match.span()
+        if start > 0 and joined[start - 1] == "\\" and joined[start] in "nrt":
+            # The letter of a JSON escape (``\\n``, ``\\t``) is not part of the word after it.
+            start += 1
         word = joined[start:end]
-        if word.isascii() or not any(c in LOOKALIKES for c in word):
+        if not word or word.isascii() or not any(c in LOOKALIKES for c in word):
             continue
         if not any(_is_latin(c) for c in word):
             letters = [c for c in word if c.isalpha()]
